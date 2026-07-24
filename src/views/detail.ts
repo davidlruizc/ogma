@@ -13,6 +13,9 @@ export function renderDetail(navigate: Navigate, meetingId: string): View {
   let audio: HTMLAudioElement | null = null;
   let lastStatus = "";
   let tab: "notes" | "transcript" = "notes";
+  // Set while a "regenerate notes" run is in flight so the otherwise
+  // done-and-frozen view resumes live refreshing until the rerun finishes.
+  let regenerating = false;
 
   function seek(ms: number) {
     if (!audio) return;
@@ -334,7 +337,31 @@ export function renderDetail(navigate: Navigate, meetingId: string): View {
         tab = "transcript";
         paintBody();
       });
-      children.push(h("div", { class: "tab-row" }, tabNotes, tabTrans));
+      // Regenerate re-runs summarization (speaker labels + notes) — useful when
+      // a generation came back with only a summary. It re-infers speakers too,
+      // so it overwrites any manual speaker renames; hence the armed confirm.
+      const regen =
+        meeting.status === "done"
+          ? armedButton(
+              "↻ REGENERATE NOTES",
+              "REGENERATE — REPLACES NOTES?",
+              "pill pill-small",
+              async () => {
+                try {
+                  regenerating = true;
+                  await api.regenerateNotes(meetingId);
+                  toast("Regenerating notes…");
+                  void load();
+                } catch (e) {
+                  regenerating = false;
+                  toast(errorMessage(e), "error");
+                }
+              },
+            )
+          : null;
+      children.push(
+        h("div", { class: "tab-row" }, tabNotes, tabTrans, h("span", { class: "flex-spacer" }), regen),
+      );
       children.push(region);
       paintBody();
     } else {
@@ -377,10 +404,16 @@ export function renderDetail(navigate: Navigate, meetingId: string): View {
   // isn't interrupted.
   const onProgress = (e: Event) => {
     const p = (e as CustomEvent<ProgressEvent>).detail;
-    if (p.meeting_id === meetingId && lastStatus !== "done") void load();
+    if (p.meeting_id !== meetingId) return;
+    if (lastStatus !== "done" || regenerating) {
+      // One bridging refresh past the frozen "done" view: after it, `lastStatus`
+      // (now the rerun's live status) drives refreshes until it lands on done.
+      regenerating = false;
+      void load();
+    }
   };
   const onChanged = () => {
-    if (lastStatus !== "done") void load();
+    if (lastStatus !== "done" || regenerating) void load();
   };
   window.addEventListener("ogma:progress", onProgress);
   window.addEventListener("ogma:changed", onChanged);

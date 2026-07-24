@@ -10,7 +10,12 @@ license = "MIT"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: keep JSON object keys in insertion order rather than sorting
+# them alphabetically. Load-bearing for the Claude notes schema, whose property
+# order controls structured-output field generation (extraction before the prose
+# summary — see providers/claude.rs). Struct serialization (stored notes,
+# config.json) is unaffected; only serde_json::Value/json! ordering changes.
+serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 thiserror = "2"
 anyhow = "1"

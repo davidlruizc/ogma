@@ -381,6 +381,17 @@ impl Storage {
         Ok(())
     }
 
+    /// Drop the stored notes (and their mirrored action items) for a meeting.
+    /// Used by "regenerate notes": with no notes row, the pipeline's
+    /// data-derived resume point re-runs summarization on the next run.
+    pub fn delete_notes(&self, meeting_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM action_items WHERE meeting_id = ?1", [meeting_id])?;
+        self.conn
+            .execute("DELETE FROM notes WHERE meeting_id = ?1", [meeting_id])?;
+        Ok(())
+    }
+
     pub fn get_notes(&self, meeting_id: &str) -> Result<Option<MeetingNotes>> {
         let raw: Option<String> = self
             .conn

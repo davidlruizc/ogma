@@ -686,6 +686,22 @@ fn retry_pipeline(app: AppHandle, meeting_id: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Discard a meeting's notes and re-run the pipeline so summarization
+/// regenerates them (e.g. after a degraded generation that returned only a
+/// summary). Clearing the notes row moves the pipeline's data-derived resume
+/// point back to the summarize stage; the transcript is untouched, so this does
+/// not re-transcribe. Already-synced destinations are not re-pushed.
+#[tauri::command]
+fn regenerate_notes(app: AppHandle, meeting_id: String) -> CmdResult<()> {
+    {
+        let state = app.state::<AppState>();
+        let storage = state.storage.lock().unwrap();
+        storage.delete_notes(&meeting_id).map_err(err_str)?;
+    }
+    spawn_pipeline(&app, meeting_id);
+    Ok(())
+}
+
 // ── settings & notion ───────────────────────────────────────────────────────
 
 /// "macos" | "windows" | "linux" — lets the UI hide platform-only settings
@@ -860,6 +876,7 @@ pub fn run() {
             import_audio_files,
             pick_folder,
             retry_pipeline,
+            regenerate_notes,
             get_platform,
             get_settings,
             save_settings,
