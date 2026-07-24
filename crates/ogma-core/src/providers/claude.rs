@@ -85,30 +85,23 @@ impl ClaudeProvider {
         }
     }
 
+    // Property order is deliberate and load-bearing: structured-output
+    // generation emits fields in this order, so the extraction lists
+    // (`key_points`, `decisions`, `action_items`, ...) come BEFORE the prose
+    // `summary`. Emitting the summary first led the model to pour everything
+    // into it and then satisfy the (present-but-may-be-empty) list fields with
+    // `[]` — worst on long, content-rich meetings. Extract first, narrate
+    // after; the bulky mechanical `speaker_assignments` goes last.
     fn output_schema() -> serde_json::Value {
         let str_array = json!({"type": "array", "items": {"type": "string"}});
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["speaker_assignments", "title", "tldr", "summary", "key_points",
-                         "decisions", "action_items", "open_questions", "highlights"],
+            "required": ["title", "key_points", "decisions", "action_items",
+                         "open_questions", "highlights", "tldr", "summary",
+                         "speaker_assignments"],
             "properties": {
-                "speaker_assignments": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["start_index", "end_index", "speaker"],
-                        "properties": {
-                            "start_index": {"type": "integer"},
-                            "end_index": {"type": "integer"},
-                            "speaker": {"type": "string"}
-                        }
-                    }
-                },
                 "title": {"type": "string"},
-                "tldr": {"type": "string"},
-                "summary": {"type": "string"},
                 "key_points": str_array,
                 "decisions": str_array,
                 "action_items": {
@@ -137,6 +130,21 @@ impl ClaudeProvider {
                             "utterance_index": {"type": "integer"}
                         }
                     }
+                },
+                "tldr": {"type": "string"},
+                "summary": {"type": "string"},
+                "speaker_assignments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["start_index", "end_index", "speaker"],
+                        "properties": {
+                            "start_index": {"type": "integer"},
+                            "end_index": {"type": "integer"},
+                            "speaker": {"type": "string"}
+                        }
+                    }
                 }
             }
         })
@@ -152,23 +160,32 @@ impl ClaudeProvider {
         format!(
             "Below is the timestamped transcript of an in-person meeting titled \"{title}\". \
              It was produced by speech-to-text with NO speaker labels. Each utterance is \
-             numbered [n] with its (mm:ss) start time.\n\
+             numbered [n] with its (mm:ss) start time. The transcript may be in any language \
+             (e.g. Spanish); write the notes in the transcript's own language.\n\
              \n\
              Your tasks:\n\
-             1. SPEAKER ATTRIBUTION: infer the distinct speakers from turn-taking, direct \
+             1. MEETING NOTES: a short specific `title`; `key_points`; `decisions` (only \
+                decisions actually made); `action_items` (task + owner if identifiable + due if \
+                mentioned); `open_questions`; 3-8 `highlights` (verbatim short quotes worth \
+                revisiting, each with its speaker label and the `utterance_index` it comes from); \
+                a 1-2 sentence `tldr`; and a `summary` (2-4 paragraphs).\n\
+             \n\
+             Extract `key_points`, `decisions`, and `action_items` DIRECTLY from the transcript. \
+             Populate them whenever the meeting contains such content, even if the same \
+             information also appears in the `summary` — do NOT leave these lists empty as a \
+             shortcut because you already covered it in prose. Treat any plan, commitment, \
+             assignment, or 'we should / need to / will / let's / voy a / hay que / vamos a' \
+             statement as an `action_item`. Leave a list empty ONLY when the meeting genuinely \
+             contains nothing of that kind (e.g. a casual conversation with no decisions).\n\
+             \n\
+             2. SPEAKER ATTRIBUTION: infer the distinct speakers from turn-taking, direct \
                 address, self-references, and context. Label them \"Speaker A\", \"Speaker B\", \
                 etc. (use a real name only when the transcript makes it certain, e.g. someone is \
                 addressed by name right before responding). Cover EVERY utterance index exactly \
                 once using contiguous ranges in `speaker_assignments` (start_index and end_index \
-                are inclusive).\n\
-             2. MEETING NOTES: a short specific `title`, a 1-2 sentence `tldr`, a `summary` \
-                (2-4 paragraphs), `key_points`, `decisions` (only decisions actually made), \
-                `action_items` (task + owner if identifiable + due if mentioned), \
-                `open_questions`, and 3-8 `highlights` (verbatim short quotes worth revisiting, \
-                each with its speaker label and the `utterance_index` it comes from).\n\
-             \n\
-             Attribution is best-effort: prefer fewer, consistent speakers over fragmenting; \
-             if a stretch is genuinely unattributable, keep it with the likeliest speaker.\n\
+                are inclusive). Attribution is best-effort: prefer fewer, consistent speakers \
+                over fragmenting; if a stretch is genuinely unattributable, keep it with the \
+                likeliest speaker.\n\
              \n\
              TRANSCRIPT:\n{lines}"
         )
@@ -242,7 +259,26 @@ impl NotesProvider for ClaudeProvider {
         }
         let prompt = Self::build_prompt(title, transcript);
         let raw = with_retries("claude notes", || self.call(&prompt)).await?;
-        Ok(assemble(transcript, raw))
+        let result = assemble(transcript, raw);
+        // Leave a breadcrumb for the "only a summary came through" failure mode:
+        // a substantive meeting that yields a non-trivial summary but nothing in
+        // any extraction list is almost certainly a bad generation, not a
+        // genuinely contentless meeting.
+        let n = &result.notes;
+        let extraction_empty = n.key_points.is_empty()
+            && n.decisions.is_empty()
+            && n.action_items.is_empty()
+            && n.open_questions.is_empty()
+            && n.highlights.is_empty();
+        if transcript.len() >= 8 && n.summary.chars().count() > 400 && extraction_empty {
+            tracing::warn!(
+                utterances = transcript.len(),
+                summary_chars = n.summary.chars().count(),
+                "claude notes: substantive meeting produced a summary but no key points, \
+                 decisions, action items, questions, or highlights — likely a degraded generation"
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -334,6 +370,26 @@ mod tests {
             end_ms: start + 1000,
             text: text.into(),
         }
+    }
+
+    // Locks in that the extraction lists serialize BEFORE the prose `summary`
+    // (and that `speaker_assignments` is last). This holds only while serde_json
+    // preserves insertion order — if the `preserve_order` feature is dropped,
+    // `json!` sorts keys alphabetically and this fails, flagging the regression.
+    #[test]
+    fn schema_emits_extraction_before_summary() {
+        let schema = ClaudeProvider::output_schema();
+        let keys: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let pos = |k: &str| keys.iter().position(|&x| x == k).unwrap();
+        for field in ["key_points", "decisions", "action_items", "open_questions", "highlights"] {
+            assert!(pos(field) < pos("summary"), "{field} must precede summary; order={keys:?}");
+        }
+        assert_eq!(*keys.last().unwrap(), "speaker_assignments", "order={keys:?}");
     }
 
     #[test]

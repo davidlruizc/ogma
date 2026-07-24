@@ -55,6 +55,10 @@ export const api = {
   retryPipeline: (meetingId: string) =>
     invoke<void>("retry_pipeline", { meetingId }),
 
+  /** Discard stored notes and re-summarize (no re-transcription). */
+  regenerateNotes: (meetingId: string) =>
+    invoke<void>("regenerate_notes", { meetingId }),
+
   /** Opens a native folder picker (Rust-side); resolves null if cancelled. */
   pickFolder: () => invoke<string | null>("pick_folder"),
 
