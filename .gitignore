@@ -31,3 +31,6 @@ plugins/*/.tauri/
 *.njsproj
 *.sln
 *.sw?
+
+# tauri-plugin build script output (regenerated on every cargo build)
+plugins/*/.tauri/
