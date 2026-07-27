@@ -30,12 +30,11 @@ struct AppState {
     transition: tokio::sync::Mutex<()>,
     /// Last tray/shortcut toggle, to debounce key auto-repeat.
     last_toggle: Mutex<Option<Instant>>,
-    /// Caps how many Whisper→Claude→Notion pipelines run at once. A batch or
-    /// drag-drop import creates one meeting per file, and each pipeline buffers
+    /// Caps how many Whisper→Claude→Notion pipelines run at once. Imports and
+    /// retries can put several meetings in flight, and each pipeline buffers
     /// a whole ~9.6MB segment per in-flight Whisper request and shares the
-    /// provider rate limits — so the fan-out is bounded instead of one live
-    /// pipeline per dropped file. Queued meetings just wait their turn; the
-    /// pipeline is resumable, so waiting costs nothing.
+    /// provider rate limits — so the fan-out is bounded. Queued meetings just
+    /// wait their turn; the pipeline is resumable, so waiting costs nothing.
     pipeline_slots: Arc<tokio::sync::Semaphore>,
     /// Set once an OTA update install is committed (download → relaunch). While
     /// set, `start_recording_locked` refuses to start a new recording, so the
@@ -363,48 +362,63 @@ async fn discard_recording(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 /// Extensions offered by the import picker and accepted by the importer.
 const IMPORT_AUDIO_EXTS: [&str; 7] = ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "aac"];
 
-/// Outcome of a (possibly multi-file) import: how many meetings were created
-/// and a human-readable line per file that failed. Emitted as `import:done`
-/// for drag-and-drop (Rust-initiated) and returned directly by the picker
-/// command.
+/// Outcome of an import: how many files went into the created meeting (all
+/// files of one batch merge into a single meeting) and human-readable error
+/// lines if it failed. Emitted as `import:done` for drag-and-drop
+/// (Rust-initiated) and returned directly by the picker command.
 #[derive(serde::Serialize, Clone)]
 struct ImportSummary {
     imported: usize,
     errors: Vec<String>,
 }
 
-/// Decode one already-picked audio file into a new meeting and kick off its
-/// pipeline. `src` must be an OS-provided path (native picker or OS drag-drop),
-/// never a webview-supplied string — that's the invariant that keeps a
-/// compromised webview from feeding arbitrary files to the transcribe→Notion
-/// pipeline. The meeting row is only created after a successful decode, and
-/// every earlier failure removes the meeting dir, so a bad file leaves nothing
-/// behind. Does not emit `meetings:changed` — the caller batches that.
-async fn import_one(app: &AppHandle, src: PathBuf, title: Option<String>) -> CmdResult<String> {
+/// Decode already-picked audio files into ONE new meeting and kick off its
+/// pipeline: several files are the "meeting recorded in parts" case and are
+/// concatenated in chronological order (file modified time, then name) before
+/// the normal transcribe→notes flow — one library entry, one summary. Paths
+/// must be OS-provided (native picker or OS drag-drop), never webview-supplied
+/// strings — that's the invariant that keeps a compromised webview from
+/// feeding arbitrary files to the transcribe→Notion pipeline. The meeting row
+/// is only created after every file decodes, and every earlier failure removes
+/// the meeting dir, so a bad file leaves nothing behind. Does not emit
+/// `meetings:changed` — the caller batches that.
+async fn import_meeting(
+    app: &AppHandle,
+    mut srcs: Vec<PathBuf>,
+    title: Option<String>,
+) -> CmdResult<String> {
+    if srcs.is_empty() {
+        return Err("no files to import".to_string());
+    }
     // Defense in depth behind the dialog filter / drop handler (e.g. a
     // typed-in filename or a non-audio item in a mixed drop).
-    if !is_supported_audio(&src) {
-        return Err(format!(
-            "unsupported file type — expected one of: {}",
-            IMPORT_AUDIO_EXTS.join(", ")
-        ));
+    for src in &srcs {
+        if !is_supported_audio(src) {
+            return Err(format!(
+                "{}: unsupported file type — expected one of: {}",
+                import_label(src),
+                IMPORT_AUDIO_EXTS.join(", ")
+            ));
+        }
+        if !src.is_file() {
+            return Err(format!("{}: file not found", import_label(src)));
+        }
     }
-    if !src.is_file() {
-        return Err(format!("file not found: {}", src.display()));
-    }
+    sort_chronologically(&mut srcs);
+
     let state = app.state::<AppState>();
     let id = uuid::Uuid::new_v4().to_string();
     let dir = state.meetings_dir().join(&id);
     let now = chrono::Local::now();
     let title = title
         .filter(|t| !t.trim().is_empty())
-        .or_else(|| src.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .or_else(|| srcs[0].file_stem().map(|s| s.to_string_lossy().to_string()))
         .unwrap_or_else(|| format!("Imported {}", now.format("%Y-%m-%d %H:%M")));
 
     // Decode + segment off the async runtime; then concat for playback.
-    let (src_task, dir_task) = (src.clone(), dir.clone());
+    let (srcs_task, dir_task) = (srcs.clone(), dir.clone());
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        let result = recording::import::import_file(&src_task, &dir_task)?;
+        let result = recording::import::import_files(&srcs_task, &dir_task)?;
         if let Err(e) = recording::wav::concat(&result.segments, &dir_task.join("audio.wav")) {
             tracing::warn!("audio concat failed: {e}");
         }
@@ -463,31 +477,44 @@ fn is_supported_audio(src: &Path) -> bool {
         .is_some_and(|e| IMPORT_AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Import each file independently, collecting per-file outcomes: one bad file
-/// never aborts the batch, and each failure contributes exactly one error line
-/// labeled with its file name. Generic over the per-file import so the
-/// partitioning logic is testable without a running Tauri app.
-async fn import_many<F, Fut>(files: Vec<PathBuf>, mut import: F) -> ImportSummary
-where
-    F: FnMut(PathBuf) -> Fut,
-    Fut: std::future::Future<Output = CmdResult<String>>,
-{
-    let mut summary = ImportSummary { imported: 0, errors: Vec::new() };
-    for src in files {
-        match import(src.clone()).await {
-            Ok(_) => summary.imported += 1,
-            Err(e) => summary.errors.push(format!("{}: {e}", import_label(&src))),
-        }
-    }
-    summary
+/// Sort import parts into playback order: file modified time (the natural
+/// order for a meeting recorded in consecutive parts — copies generally
+/// preserve it), then file name as the tiebreaker/fallback, so `part1/part2`
+/// naming still wins when timestamps are missing or identical.
+fn sort_chronologically(files: &mut [PathBuf]) {
+    files.sort_by_cached_key(|p| {
+        let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        (mtime, p.file_name().map(|n| n.to_ascii_lowercase()))
+    });
 }
 
-/// Import external audio files (WAV/M4A/MP3/FLAC/OGG) as new meetings via a
-/// native multi-select picker: pick → decode → 16 kHz mono 5-min segments →
-/// normal pipeline. The picker runs Rust-side so the webview never supplies a
-/// path. Each file is imported independently; one bad file doesn't abort the
-/// rest — its error comes back in the summary. Returns a zero summary if the
-/// user cancels.
+/// Run one import batch → one merged meeting, shaping the outcome into an
+/// `ImportSummary`: all files imported on success, none on failure (the merge
+/// is all-or-nothing — errors arrive already labeled with the offending file's
+/// name). Empty input is a silent no-op. Generic over the import so the
+/// summary shaping is testable without a running Tauri app.
+async fn import_merged<F, Fut>(files: Vec<PathBuf>, import: F) -> ImportSummary
+where
+    F: FnOnce(Vec<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = CmdResult<String>>,
+{
+    if files.is_empty() {
+        return ImportSummary { imported: 0, errors: Vec::new() };
+    }
+    let count = files.len();
+    match import(files).await {
+        Ok(_) => ImportSummary { imported: count, errors: Vec::new() },
+        Err(e) => ImportSummary { imported: 0, errors: vec![e] },
+    }
+}
+
+/// Import external audio files (WAV/M4A/MP3/FLAC/OGG) as ONE new meeting via a
+/// native multi-select picker: pick → decode each, in chronological order →
+/// 16 kHz mono 5-min segments → normal pipeline. The picker runs Rust-side so
+/// the webview never supplies a path. The merge is all-or-nothing — one bad
+/// file aborts the import (its error, labeled with the file name, comes back
+/// in the summary) rather than producing a meeting with a silent gap. Returns
+/// a zero summary if the user cancels.
 #[tauri::command]
 async fn import_audio_files(app: AppHandle) -> CmdResult<ImportSummary> {
     use tauri_plugin_dialog::DialogExt;
@@ -506,19 +533,20 @@ async fn import_audio_files(app: AppHandle) -> CmdResult<ImportSummary> {
         return Ok(ImportSummary { imported: 0, errors: Vec::new() }); // cancelled
     };
 
-    // A picked entry that won't resolve to a path is its own error line, and
-    // doesn't stop the rest of the batch.
-    let mut errors = Vec::new();
+    // A picked entry that won't resolve to a path aborts the import: the batch
+    // becomes one merged meeting, and silently dropping a part of it would be
+    // worse than importing nothing.
     let mut paths = Vec::new();
     for file in picked {
         match file.into_path() {
             Ok(p) => paths.push(p),
-            Err(e) => errors.push(err_str(e)),
+            Err(e) => {
+                return Ok(ImportSummary { imported: 0, errors: vec![err_str(e)] });
+            }
         }
     }
 
-    let mut summary = import_many(paths, |src| import_one(&app, src, None)).await;
-    summary.errors.splice(0..0, errors);
+    let summary = import_merged(paths, |srcs| import_meeting(&app, srcs, None)).await;
     if summary.imported > 0 {
         let _ = app.emit("meetings:changed", ());
     }
@@ -528,12 +556,12 @@ async fn import_audio_files(app: AppHandle) -> CmdResult<ImportSummary> {
 /// Import audio files dropped onto the window. Paths come from the OS drag-drop
 /// event (handled in `on_window_event`), not from the webview, so the same
 /// "webview never supplies a path" invariant as the picker holds. Non-audio
-/// items in a mixed drop are ignored. Emits `import:done` with the summary so
-/// the frontend can toast the result.
+/// items in a mixed drop are ignored; the audio files merge into one meeting.
+/// Emits `import:done` with the summary so the frontend can toast the result.
 async fn import_dropped(app: AppHandle, paths: Vec<PathBuf>) {
     // Silently skip non-audio items dropped alongside audio.
     let audio: Vec<PathBuf> = paths.into_iter().filter(|p| is_supported_audio(p)).collect();
-    let summary = import_many(audio, |src| import_one(&app, src, None)).await;
+    let summary = import_merged(audio, |srcs| import_meeting(&app, srcs, None)).await;
     // Nothing droppable at all → stay silent rather than toast a no-op.
     if summary.imported == 0 && summary.errors.is_empty() {
         return;
@@ -916,60 +944,42 @@ mod tests {
         assert!(!is_supported_audio(Path::new("wav/readme.md")));
     }
 
+    /// A multi-file batch is one import call (one merged meeting), and the
+    /// summary counts every file that went into it.
     #[tokio::test]
-    async fn import_many_counts_every_success() {
-        let summary =
-            import_many(paths(&["a.wav", "b.wav"]), |_| async { Ok("id".to_string()) }).await;
-        assert_eq!(summary.imported, 2);
-        assert!(summary.errors.is_empty());
-    }
-
-    #[tokio::test]
-    async fn import_many_reports_every_failure_and_imports_nothing() {
-        let summary =
-            import_many(paths(&["a.wav", "b.wav"]), |_| async { Err("boom".to_string()) }).await;
-        assert_eq!(summary.imported, 0);
-        assert_eq!(summary.errors.len(), 2);
-        assert!(summary.errors.iter().all(|e| e.contains("boom")));
-    }
-
-    /// The PR's central claim: one bad file must not abort the batch.
-    #[tokio::test]
-    async fn import_many_keeps_going_past_a_bad_file() {
-        let attempted = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&attempted);
-        let summary = import_many(paths(&["good1.wav", "bad.wav", "good2.wav"]), move |src| {
+    async fn import_merged_counts_all_files_of_a_successful_batch() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&received);
+        let summary = import_merged(paths(&["a.wav", "b.wav", "c.wav"]), move |srcs| {
             let seen = Arc::clone(&seen);
             async move {
-                seen.lock().unwrap().push(src.clone());
-                if src == Path::new("bad.wav") {
-                    Err("decode failed".to_string())
-                } else {
-                    Ok("id".to_string())
-                }
+                *seen.lock().unwrap() = srcs;
+                Ok("id".to_string())
             }
         })
         .await;
 
-        // Both good files still imported, and the bad one didn't short-circuit.
-        assert_eq!(summary.imported, 2);
-        assert_eq!(attempted.lock().unwrap().len(), 3);
-        // Exactly one error line, labeled with the offending file name.
-        assert_eq!(summary.errors, vec!["bad.wav: decode failed".to_string()]);
+        assert_eq!(summary.imported, 3);
+        assert!(summary.errors.is_empty());
+        // All files reached the importer in a single call.
+        assert_eq!(*received.lock().unwrap(), paths(&["a.wav", "b.wav", "c.wav"]));
     }
 
+    /// The merge is all-or-nothing: a failed import reports zero files and the
+    /// importer's (already file-labeled) error verbatim.
     #[tokio::test]
-    async fn import_many_labels_errors_by_file_name_not_full_path() {
-        let summary = import_many(paths(&["/tmp/deep/nested/take one.mp3"]), |_| async {
-            Err("unsupported".to_string())
+    async fn import_merged_failure_imports_nothing() {
+        let summary = import_merged(paths(&["a.wav", "b.wav"]), |_| async {
+            Err("b.wav: decode failed".to_string())
         })
         .await;
-        assert_eq!(summary.errors, vec!["take one.mp3: unsupported".to_string()]);
+        assert_eq!(summary.imported, 0);
+        assert_eq!(summary.errors, vec!["b.wav: decode failed".to_string()]);
     }
 
     #[tokio::test]
-    async fn import_many_on_empty_input_is_a_silent_no_op() {
-        let summary = import_many(Vec::new(), |_| async { Ok("id".to_string()) }).await;
+    async fn import_merged_on_empty_input_is_a_silent_no_op() {
+        let summary = import_merged(Vec::new(), |_| async { Ok("id".to_string()) }).await;
         assert_eq!(summary.imported, 0);
         assert!(summary.errors.is_empty());
     }
@@ -985,10 +995,10 @@ mod tests {
 
         let imported = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&imported);
-        let summary = import_many(audio, move |src| {
+        let summary = import_merged(audio, move |srcs| {
             let seen = Arc::clone(&seen);
             async move {
-                seen.lock().unwrap().push(src);
+                *seen.lock().unwrap() = srcs;
                 Ok("id".to_string())
             }
         })
@@ -997,5 +1007,35 @@ mod tests {
         assert_eq!(summary.imported, 2);
         assert!(summary.errors.is_empty());
         assert_eq!(*imported.lock().unwrap(), paths(&["talk.wav", "call.m4a"]));
+    }
+
+    /// Parts with unreadable metadata (nonexistent files here) fall back to
+    /// case-insensitive name order, so `part1/Part2/part10`-style naming sorts
+    /// lexically (not numerically — good enough for the fallback).
+    #[test]
+    fn sort_chronologically_falls_back_to_file_name_order() {
+        let mut files = paths(&["Part2.m4a", "part1.m4a", "part3.m4a"]);
+        sort_chronologically(&mut files);
+        assert_eq!(files, paths(&["part1.m4a", "Part2.m4a", "part3.m4a"]));
+    }
+
+    /// With real files, modified time wins over name: the older recording
+    /// comes first even when its name sorts later.
+    #[test]
+    fn sort_chronologically_orders_by_modified_time_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let newer = tmp.path().join("a-newer.wav");
+        let older = tmp.path().join("z-older.wav");
+        std::fs::write(&older, b"x").unwrap();
+        std::fs::write(&newer, b"x").unwrap();
+        // Push the mtimes far apart without sleeping.
+        let f = std::fs::OpenOptions::new().write(true).open(&older).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        drop(f);
+
+        let mut files = vec![newer.clone(), older.clone()];
+        sort_chronologically(&mut files);
+        assert_eq!(files, vec![older, newer]);
     }
 }

@@ -29,6 +29,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 
+[dev-dependencies]
+tempfile = "3"
+
 # Desktop-only (PLAN.md backlog #2): global shortcut for tray quick-start.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"

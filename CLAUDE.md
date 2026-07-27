@@ -42,7 +42,7 @@ Phases 1–3 implemented (Windows desktop) and **verified end-to-end against the
 - Unlabeled speaker sentinel is `"Speaker ?"` (`pipeline::UNLABELED_SPEAKER`).
 - MCP mode must never print to stdout except JSON-RPC (logging goes to stderr).
 - `Recorder` uses a dedicated audio thread because cpal streams are `!Send`; `stop()` is called via `spawn_blocking`.
-- Audio import (`recording/import.rs`) decodes via `symphonia` (decode-only — WAV write stays hand-rolled, still no ffmpeg) and emits the same rotating 5-min 16kHz segments the live recorder produces, so everything downstream is untouched.
+- Audio import (`recording/import.rs`) decodes via `symphonia` (decode-only — WAV write stays hand-rolled, still no ffmpeg) and emits the same rotating 5-min 16kHz segments the live recorder produces, so everything downstream is untouched. A multi-file pick/drop merges into **one** meeting (parts concatenated by file mtime, name as tiebreaker), all-or-nothing — one bad file aborts the import rather than leaving a silent gap.
 
 ## Locked-in decisions (don't relitigate without asking the user)
 

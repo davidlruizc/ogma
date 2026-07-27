@@ -28,7 +28,8 @@ export function renderLibrary(navigate: Navigate): View {
     {
       class: "pill",
       title:
-        "Import audio files (WAV, M4A, MP3, FLAC, OGG) — pick one or many, or drag them onto the window",
+        "Import audio files (WAV, M4A, MP3, FLAC, OGG) — pick one or many, or drag them onto the window. " +
+        "Multiple files are combined into one meeting, oldest first.",
       onclick: async () => {
         try {
           importBtn.disabled = true;
