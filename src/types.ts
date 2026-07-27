@@ -98,7 +98,10 @@ export interface ProgressEvent {
   error: string | null;
 }
 
-/** Result of importing one or more audio files (picker or drag-and-drop). */
+/**
+ * Result of importing audio files (picker or drag-and-drop). A multi-file
+ * batch merges into one meeting; `imported` counts the files that went in.
+ */
 export interface ImportSummary {
   imported: number;
   errors: string[];

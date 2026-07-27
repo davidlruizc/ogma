@@ -1,4 +1,4 @@
-//! Import an external audio file as if it had been recorded live.
+//! Import external audio files as if they had been recorded live.
 //!
 //! Decodes WAV/M4A/MP3/FLAC/OGG via symphonia, downmixes to mono, resamples to
 //! 16 kHz and writes the same rotating 5-minute `seg-NNN.wav` segments the
@@ -6,6 +6,10 @@
 //! pipeline resume) works unchanged. This is the desktop half of the mobile
 //! fallback path from PLAN.md Phase 4: record with Voice Memos (M4A), import,
 //! run the normal pipeline.
+//!
+//! Multiple files decode into one shared segment sink, i.e. one meeting: the
+//! "meeting recorded in parts" case. Each file gets its own decoder and
+//! resampler, so parts may differ in format, sample rate and channel count.
 
 use std::fs::File;
 use std::path::Path;
@@ -33,8 +37,40 @@ const MAX_IMPORT_SAMPLES: u64 = MAX_IMPORT_HOURS * 3600 * wav::SAMPLE_RATE as u6
 /// like a finished recording. Fails without leaving partial segments behind
 /// only in the sense that callers should treat any `Err` as "discard the dir".
 pub fn import_file(src: &Path, meeting_dir: &Path) -> Result<RecordingResult> {
-    std::fs::create_dir_all(meeting_dir)?;
+    import_files(std::slice::from_ref(&src.to_path_buf()), meeting_dir)
+}
 
+/// Decode `srcs`, in order, into one run of 5-minute segments under
+/// `meeting_dir` — several separately-recorded parts of the same meeting
+/// become a single recording. All-or-nothing: any file failing to decode fails
+/// the whole import (a merged meeting silently missing its middle part would
+/// be worse than no import), and callers should treat any `Err` as "discard
+/// the dir". Errors are prefixed with the offending file's name. The
+/// [`MAX_IMPORT_HOURS`] cap applies to the combined length.
+pub fn import_files(srcs: &[std::path::PathBuf], meeting_dir: &Path) -> Result<RecordingResult> {
+    std::fs::create_dir_all(meeting_dir)?;
+    let mut sink = SegmentSink::new(meeting_dir).with_max_samples(MAX_IMPORT_SAMPLES);
+    for src in srcs {
+        decode_into(src, &mut sink).map_err(|e| {
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| src.display().to_string());
+            Error::Audio(format!("{name}: {e}"))
+        })?;
+    }
+    let result = sink.finish()?;
+    if result.duration_ms == 0 {
+        return Err(Error::Audio("no audio could be decoded".into()));
+    }
+    Ok(result)
+}
+
+/// Decode one file into `sink`, with its own decoder/resampler (parts of a
+/// meeting may differ in format and rate). Validates per file: zero decodable
+/// audio and >10% silent truncation are errors, so a bad part can't quietly
+/// shorten the merged meeting.
+fn decode_into(src: &Path, sink: &mut SegmentSink) -> Result<()> {
     let file = File::open(src)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -67,7 +103,7 @@ pub fn import_file(src: &Path, meeting_dir: &Path) -> Result<RecordingResult> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| Error::Audio(format!("unsupported audio codec: {e}")))?;
 
-    let mut sink = SegmentSink::new(meeting_dir).with_max_samples(MAX_IMPORT_SAMPLES);
+    let start_samples = sink.total_samples();
     let mut resampler: Option<Resampler> = None;
     let mut in_rate: u32 = 0;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -134,18 +170,19 @@ pub fn import_file(src: &Path, meeting_dir: &Path) -> Result<RecordingResult> {
         sink.write(&out)?;
     }
 
-    let result = sink.finish()?;
-    if result.duration_ms == 0 {
+    let decoded_ms =
+        ((sink.total_samples() - start_samples) * 1000 / wav::SAMPLE_RATE as u64) as i64;
+    if decoded_ms == 0 {
         return Err(Error::Audio("no audio could be decoded from the file".into()));
     }
     // Don't let a partially corrupt/truncated file import silently short: the
     // pipeline would produce notes for a fraction of the meeting and nothing
     // would tell the user.
     if let Some(expected) = expected_ms.filter(|&e| e > 0) {
-        if result.duration_ms < expected * 9 / 10 {
+        if decoded_ms < expected * 9 / 10 {
             return Err(Error::Audio(format!(
                 "only {} s of the file's {} s could be decoded — the file appears corrupt or truncated",
-                result.duration_ms / 1000,
+                decoded_ms / 1000,
                 expected / 1000
             )));
         }
@@ -155,7 +192,7 @@ pub fn import_file(src: &Path, meeting_dir: &Path) -> Result<RecordingResult> {
             "import decoded with gaps: {skipped_packets} corrupt packet(s) skipped, ended early: {truncated}"
         );
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -277,6 +314,61 @@ mod tests {
             err.to_string().contains("could be decoded"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Two files merge into one recording, concatenated in the given order —
+    /// the "meeting recorded in parts" case.
+    #[test]
+    fn merges_multiple_files_in_order_into_one_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Part 1: 1 s of strongly positive samples; part 2: 1 s of negative —
+        // distinguishable after resampling, to assert order.
+        let a = tmp.path().join("part1.wav");
+        write_test_wav(&a, 16_000, 1, &vec![8000i16; 16_000]);
+        let b = tmp.path().join("part2.wav");
+        write_test_wav(&b, 16_000, 1, &vec![-8000i16; 16_000]);
+
+        let dir = tmp.path().join("meeting");
+        let result = import_files(&[a, b], &dir).unwrap();
+        assert_eq!(result.segments.len(), 1);
+        assert!((result.duration_ms - 2000).abs() <= 20, "duration {}", result.duration_ms);
+
+        // First stretch of the segment is part 1's audio, the tail is part 2's.
+        let bytes = std::fs::read(&result.segments[0]).unwrap();
+        let sample_at = |i: usize| i16::from_le_bytes([bytes[44 + 2 * i], bytes[45 + 2 * i]]);
+        assert!(sample_at(1000) > 4000, "start should be part 1: {}", sample_at(1000));
+        let n = wav::sample_count(&result.segments[0]).unwrap() as usize;
+        assert!(sample_at(n - 1000) < -4000, "end should be part 2: {}", sample_at(n - 1000));
+    }
+
+    /// Parts may differ in sample rate and channel count — each file gets its
+    /// own resampler.
+    #[test]
+    fn merges_files_with_different_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("mono16k.wav");
+        write_test_wav(&a, 16_000, 1, &vec![1000i16; 16_000]);
+        let b = tmp.path().join("stereo44k.wav");
+        write_test_wav(&b, 44_100, 2, &vec![1000i16; 44_100 * 2]);
+
+        let dir = tmp.path().join("meeting");
+        let result = import_files(&[a, b], &dir).unwrap();
+        assert!((result.duration_ms - 2000).abs() <= 20, "duration {}", result.duration_ms);
+    }
+
+    /// All-or-nothing: one bad part fails the whole merged import, and the
+    /// error names the offending file.
+    #[test]
+    fn merged_import_fails_when_any_file_is_bad() {
+        let tmp = tempfile::tempdir().unwrap();
+        let good = tmp.path().join("part1.wav");
+        write_test_wav(&good, 16_000, 1, &vec![1000i16; 16_000]);
+        let bad = tmp.path().join("part2.wav");
+        std::fs::write(&bad, b"definitely not a wav file").unwrap();
+
+        let dir = tmp.path().join("meeting");
+        let err = import_files(&[good, bad], &dir).unwrap_err();
+        assert!(err.to_string().contains("part2.wav"), "unexpected error: {err}");
     }
 
     #[test]

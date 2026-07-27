@@ -47,8 +47,9 @@ export const api = {
   discardRecording: () => invoke<void>("discard_recording"),
 
   /**
-   * Opens a native multi-select file picker (Rust-side) and imports each
-   * chosen audio file as its own meeting. Resolves a zero summary if cancelled.
+   * Opens a native multi-select file picker (Rust-side) and imports the chosen
+   * audio files as ONE meeting (parts concatenated chronologically). Resolves
+   * a zero summary if cancelled.
    */
   importAudioFiles: () => invoke<ImportSummary>("import_audio_files"),
 

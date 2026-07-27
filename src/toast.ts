@@ -15,9 +15,10 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
 /** Toast the outcome of an audio import (picker or drag-and-drop). */
 export function toastImportSummary(summary: ImportSummary): void {
   const { imported, errors } = summary;
-  if (imported > 0) {
-    const noun = imported === 1 ? "file" : "files";
-    toast(`Imported ${imported} ${noun} — processing…`, "success");
+  if (imported === 1) {
+    toast("Imported 1 file — processing…", "success");
+  } else if (imported > 1) {
+    toast(`Imported ${imported} files as one meeting — processing…`, "success");
   }
   for (const err of errors) toast(err, "error");
   // imported === 0 && errors.length === 0 means "picker cancelled" — stay quiet.
