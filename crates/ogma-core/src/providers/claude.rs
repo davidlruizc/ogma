@@ -232,6 +232,11 @@ impl ClaudeProvider {
             })?;
         let notes: ClaudeNotes = serde_json::from_str(text)?;
         if is_degenerate(&notes) {
+            tracing::warn!(
+                "degenerate Claude response: stop_reason={stop_reason} usage={} text starts: {}",
+                value["usage"],
+                truncate(text, 300),
+            );
             return Err(Error::Api {
                 provider: "anthropic",
                 status: 200,
