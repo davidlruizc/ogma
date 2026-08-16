@@ -230,8 +230,26 @@ impl ClaudeProvider {
                 status: 200,
                 message: "no text block in response".into(),
             })?;
-        Ok(serde_json::from_str(text)?)
+        let notes: ClaudeNotes = serde_json::from_str(text)?;
+        if is_degenerate(&notes) {
+            return Err(Error::Api {
+                provider: "anthropic",
+                status: 200,
+                message: "model returned empty notes (schema-valid but blank output) — retry the pipeline".into(),
+            });
+        }
+        Ok(notes)
     }
+}
+
+/// A schema-constrained response can be valid JSON yet carry no content —
+/// every string blank, every array empty. That must be treated as a failed
+/// call, not saved as notes: a non-empty transcript always warrants a title,
+/// a summary, and at least one speaker range.
+fn is_degenerate(raw: &ClaudeNotes) -> bool {
+    raw.speaker_assignments.is_empty()
+        || raw.title.trim().is_empty()
+        || raw.summary.trim().is_empty()
 }
 
 #[async_trait::async_trait]
@@ -369,6 +387,51 @@ mod tests {
         assert_eq!(result.segments[0].text, "Hi everyone. Let's get started.");
         assert_eq!(result.segments[1].speaker, "Speaker B");
         assert_eq!(result.notes.highlights[0].timestamp_ms, 3000);
+    }
+
+    #[test]
+    fn degenerate_empty_response_is_rejected() {
+        let empty = ClaudeNotes {
+            speaker_assignments: vec![],
+            title: "".into(),
+            tldr: "".into(),
+            summary: "".into(),
+            key_points: vec![],
+            decisions: vec![],
+            action_items: vec![],
+            open_questions: vec![],
+            highlights: vec![],
+        };
+        assert!(is_degenerate(&empty));
+
+        // Assignments present but no notes text is still degenerate.
+        let no_text = ClaudeNotes {
+            speaker_assignments: vec![SpeakerRange {
+                start_index: 0,
+                end_index: 0,
+                speaker: "Speaker A".into(),
+            }],
+            title: " ".into(),
+            ..empty
+        };
+        assert!(is_degenerate(&no_text));
+
+        let ok = ClaudeNotes {
+            speaker_assignments: vec![SpeakerRange {
+                start_index: 0,
+                end_index: 0,
+                speaker: "Speaker A".into(),
+            }],
+            title: "Standup".into(),
+            tldr: "Quick sync.".into(),
+            summary: "We synced.".into(),
+            key_points: vec![],
+            decisions: vec![],
+            action_items: vec![],
+            open_questions: vec![],
+            highlights: vec![],
+        };
+        assert!(!is_degenerate(&ok));
     }
 
     #[test]

@@ -232,6 +232,15 @@ impl Storage {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Drop every sync record for a meeting. Used when notes are regenerated:
+    /// existing syncs point at content rendered from the old notes, so the
+    /// fan-out must re-send all enabled destinations.
+    pub fn clear_syncs(&self, meeting_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meeting_syncs WHERE meeting_id = ?1", [meeting_id])?;
+        Ok(())
+    }
+
     pub fn delete_meeting(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM transcript_fts WHERE meeting_id = ?1", [id])?;
@@ -602,6 +611,11 @@ mod tests {
             s.get_meeting("m1").unwrap().notion_page_id.as_deref(),
             Some("page-456")
         );
+
+        // Clearing drops all records (notes regeneration invalidates syncs).
+        s.clear_syncs("m1").unwrap();
+        assert!(s.synced_destinations("m1").unwrap().is_empty());
+        assert!(s.get_meeting("m1").unwrap().notion_page_id.is_none());
     }
 
     /// A database created by a pre-`meeting_syncs` Ogma carries the Notion

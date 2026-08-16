@@ -174,6 +174,10 @@ impl Pipeline {
         let mut storage = self.storage.lock().unwrap();
         storage.replace_segments(meeting_id, &result.segments)?;
         storage.save_notes(meeting_id, &result.notes)?;
+        // These notes supersede whatever was synced before (no-op on a first
+        // run) — clear the records so every destination re-sends the fresh
+        // content instead of being skipped as already-synced.
+        storage.clear_syncs(meeting_id)?;
         // Adopt Claude's title when the user left the default.
         if title.trim().is_empty() || title.starts_with("Meeting ") {
             storage.set_title(meeting_id, &result.notes.title)?;
