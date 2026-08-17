@@ -223,6 +223,41 @@ export function renderDetail(navigate: Navigate, meetingId: string): View {
       );
     }
 
+    // A meeting can end up "done" with blank notes (e.g. the model returned
+    // schema-valid but empty output before that was guarded against). Surface
+    // a retry so it can be reprocessed — resume re-runs only the notes stage.
+    const notesEmpty =
+      !detail.notes || (!detail.notes.summary.trim() && !detail.notes.tldr.trim());
+    if (meeting.status === "done" && notesEmpty) {
+      return h(
+        "div",
+        { class: "pipeline" },
+        h("div", { class: "section-label" }, "PIPELINE — finished, but notes are empty"),
+        h("div", { class: "step-name pipeline-error" }, "Notes came back empty"),
+        h(
+          "div",
+          { class: "step-sub" },
+          "The transcript is intact. Retry regenerates speaker labels and notes without re-transcribing.",
+        ),
+        h(
+          "button",
+          {
+            class: "pill pill-accent",
+            style: "align-self:flex-start",
+            onclick: async () => {
+              try {
+                await api.retryPipeline(meetingId);
+                toast("Retrying…");
+              } catch (e) {
+                toast(errorMessage(e), "error");
+              }
+            },
+          },
+          "↻ REGENERATE NOTES",
+        ),
+      );
+    }
+
     if (meeting.status === "recording") {
       return h(
         "div",

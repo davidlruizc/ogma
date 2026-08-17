@@ -174,13 +174,25 @@ impl ClaudeProvider {
         )
     }
 
-    async fn call(&self, prompt: &str) -> Result<ClaudeNotes> {
-        let body = json!({
+    /// One Claude request. `Ok(None)` means the call succeeded at the HTTP
+    /// level but the model returned a schema-valid yet blank result (see
+    /// `is_degenerate`) — the caller decides whether to retry.
+    async fn call(&self, prompt: &str, utterance_count: usize) -> Result<Option<ClaudeNotes>> {
+        let mut body = json!({
             "model": self.model,
             "max_tokens": MAX_TOKENS,
             "output_config": {"format": {"type": "json_schema", "schema": Self::output_schema()}},
             "messages": [{"role": "user", "content": prompt}],
         });
+        // Current Sonnet/Opus models run adaptive thinking by default. For
+        // this call it is pure cost: the output is schema-constrained
+        // extraction, and in practice the model sometimes reasons for
+        // thousands of tokens and then emits an empty-but-valid object.
+        // Fable/Mythos reject an explicit "disabled" (thinking is always on
+        // there), so only send it where it is accepted.
+        if supports_disabled_thinking(&self.model) {
+            body["thinking"] = json!({"type": "disabled"});
+        }
 
         let resp = self
             .client
@@ -230,8 +242,34 @@ impl ClaudeProvider {
                 status: 200,
                 message: "no text block in response".into(),
             })?;
-        Ok(serde_json::from_str(text)?)
+        let notes: ClaudeNotes = serde_json::from_str(text)?;
+        if is_degenerate(&notes) {
+            tracing::warn!(
+                "degenerate Claude response: model={} utterances={utterance_count} stop_reason={stop_reason} usage={} text starts: {}",
+                self.model,
+                value["usage"],
+                truncate(text, 300),
+            );
+            return Ok(None);
+        }
+        Ok(Some(notes))
     }
+}
+
+/// Whether the model accepts an explicit `thinking: {type: "disabled"}`.
+/// Fable/Mythos always think and return 400 for it; everything else accepts it.
+fn supports_disabled_thinking(model: &str) -> bool {
+    !(model.starts_with("claude-fable") || model.starts_with("claude-mythos"))
+}
+
+/// A schema-constrained response can be valid JSON yet carry no content —
+/// every string blank, every array empty. That must be treated as a failed
+/// call, not saved as notes: a non-empty transcript always warrants a title,
+/// a summary, and at least one speaker range.
+fn is_degenerate(raw: &ClaudeNotes) -> bool {
+    raw.speaker_assignments.is_empty()
+        || raw.title.trim().is_empty()
+        || raw.summary.trim().is_empty()
 }
 
 #[async_trait::async_trait]
@@ -241,8 +279,29 @@ impl NotesProvider for ClaudeProvider {
             return Err(Error::InvalidState("transcript is empty".into()));
         }
         let prompt = Self::build_prompt(title, transcript);
-        let raw = with_retries("claude notes", || self.call(&prompt)).await?;
-        Ok(assemble(transcript, raw))
+        // A blank-but-valid response is usually a one-off; retry the whole
+        // call once before failing the pipeline stage.
+        const DEGENERATE_ATTEMPTS: u32 = 2;
+        for attempt in 1..=DEGENERATE_ATTEMPTS {
+            let outcome =
+                with_retries("claude notes", || self.call(&prompt, transcript.len())).await?;
+            match outcome {
+                Some(raw) => return Ok(assemble(transcript, raw)),
+                None if attempt < DEGENERATE_ATTEMPTS => {
+                    tracing::warn!(
+                        "claude notes attempt {attempt} returned empty notes; retrying once"
+                    );
+                }
+                None => {}
+            }
+        }
+        Err(Error::Api {
+            provider: "anthropic",
+            status: 200,
+            message: format!(
+                "model returned empty notes (schema-valid but blank output) {DEGENERATE_ATTEMPTS} times — retry the pipeline"
+            ),
+        })
     }
 }
 
@@ -337,6 +396,15 @@ mod tests {
     }
 
     #[test]
+    fn disabled_thinking_only_sent_where_accepted() {
+        assert!(supports_disabled_thinking("claude-sonnet-5"));
+        assert!(supports_disabled_thinking("claude-opus-5"));
+        assert!(supports_disabled_thinking("claude-haiku-4-5"));
+        assert!(!supports_disabled_thinking("claude-fable-5"));
+        assert!(!supports_disabled_thinking("claude-mythos-5"));
+    }
+
+    #[test]
     fn assemble_merges_ranges_and_collapses_runs() {
         let transcript = vec![
             utt(0, "Hi everyone."),
@@ -369,6 +437,51 @@ mod tests {
         assert_eq!(result.segments[0].text, "Hi everyone. Let's get started.");
         assert_eq!(result.segments[1].speaker, "Speaker B");
         assert_eq!(result.notes.highlights[0].timestamp_ms, 3000);
+    }
+
+    #[test]
+    fn degenerate_empty_response_is_rejected() {
+        let empty = ClaudeNotes {
+            speaker_assignments: vec![],
+            title: "".into(),
+            tldr: "".into(),
+            summary: "".into(),
+            key_points: vec![],
+            decisions: vec![],
+            action_items: vec![],
+            open_questions: vec![],
+            highlights: vec![],
+        };
+        assert!(is_degenerate(&empty));
+
+        // Assignments present but no notes text is still degenerate.
+        let no_text = ClaudeNotes {
+            speaker_assignments: vec![SpeakerRange {
+                start_index: 0,
+                end_index: 0,
+                speaker: "Speaker A".into(),
+            }],
+            title: " ".into(),
+            ..empty
+        };
+        assert!(is_degenerate(&no_text));
+
+        let ok = ClaudeNotes {
+            speaker_assignments: vec![SpeakerRange {
+                start_index: 0,
+                end_index: 0,
+                speaker: "Speaker A".into(),
+            }],
+            title: "Standup".into(),
+            tldr: "Quick sync.".into(),
+            summary: "We synced.".into(),
+            key_points: vec![],
+            decisions: vec![],
+            action_items: vec![],
+            open_questions: vec![],
+            highlights: vec![],
+        };
+        assert!(!is_degenerate(&ok));
     }
 
     #[test]
